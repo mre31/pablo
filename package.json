@@ -1,0 +1,50 @@
+{
+  "name": "pablo-cli",
+  "version": "1.0.0",
+  "description": "Pablo - Local Computer-Use and Desktop Troubleshooting Agent CLI",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "pablo": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "pablo",
+    "agy",
+    "agent",
+    "cli",
+    "troubleshooting",
+    "linux",
+    "windows",
+    "desktop",
+    "automation"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "boxen": "^7.1.1",
+    "chalk": "^5.3.0",
+    "cli-markdown": "^3.5.1",
+    "cli-table3": "^0.6.5",
+    "commander": "^12.1.0",
+    "execa": "^9.3.1",
+    "gradient-string": "^2.0.2",
+    "marked": "^15.0.12",
+    "marked-terminal": "^7.3.0",
+    "ora": "^8.0.1",
+    "prompts": "^2.4.2"
+  },
+  "devDependencies": {
+    "@types/gradient-string": "^1.1.6",
+    "@types/marked-terminal": "^6.1.1",
+    "@types/node": "^22.5.4",
+    "@types/prompts": "^2.4.9",
+    "tsup": "^8.2.4",
+    "typescript": "^5.5.4"
+  }
+}
