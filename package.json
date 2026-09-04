@@ -11,6 +11,7 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "start": "node dist/index.js",
+    "test": "node --import tsx --test --test-concurrency=1 test/**/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [
@@ -45,6 +46,10 @@
     "@types/node": "^22.5.4",
     "@types/prompts": "^2.4.9",
     "tsup": "^8.2.4",
+    "tsx": "^4.23.13",
     "typescript": "^5.5.4"
+  },
+  "overrides": {
+    "esbuild": "^0.28.2"
   }
 }

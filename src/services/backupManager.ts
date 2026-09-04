@@ -1,5 +1,18 @@
-import { existsSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync, accessSync, constants } from 'node:fs';
-import { execSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  copyFileSync,
+  readFileSync,
+  writeFileSync,
+  readdirSync,
+  lstatSync,
+  readlinkSync,
+  unlinkSync,
+  accessSync,
+  constants,
+} from 'node:fs';
+import { execFileSync, execSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import chalk from 'chalk';
@@ -17,6 +30,14 @@ export interface MovedFileItem {
   to: string;
 }
 
+export interface CreatedFileRecord {
+  path: string;
+  type: 'file' | 'symlink';
+  sha256: string;
+  size: number;
+  recordedAt: string;
+}
+
 export interface CommandLogEntry {
   stepIndex?: number;
   toolName: string;
@@ -31,12 +52,14 @@ export interface CommandLogEntry {
 }
 
 export interface SessionManifest {
+  changeTrackingVersion?: number;
   sessionId: string;
   timestamp: string;
   command: string;
   request: string;
   modifiedFiles: BackupItem[];
   createdFiles: string[];
+  createdFileRecords?: CreatedFileRecord[];
   movedFiles?: MovedFileItem[];
   auditLogPath?: string;
   commandLogCount?: number;
@@ -70,6 +93,58 @@ const PABLO_DATA_DIR = process.env.LOCALAPPDATA
   ? path.join(process.env.LOCALAPPDATA, 'pablo')
   : path.join(homedir(), '.local', 'share', 'pablo');
 const BACKUPS_DIR = path.join(PABLO_DATA_DIR, 'backups');
+const CHANGE_TRACKING_VERSION = 2;
+
+function isPathInside(parent: string, candidate: string): boolean {
+  const relative = path.relative(path.resolve(parent), path.resolve(candidate));
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+function shouldIgnoreTrackedPath(resolved: string): boolean {
+  return (
+    resolved === BACKUPS_DIR ||
+    isPathInside(BACKUPS_DIR, resolved) ||
+    resolved.startsWith('/usr/bin/') ||
+    resolved.startsWith('/bin/') ||
+    resolved.endsWith(`${path.sep}manifest.json`)
+  );
+}
+
+function fingerprintCreatedFile(filePath: string): CreatedFileRecord | null {
+  try {
+    const stats = lstatSync(filePath);
+    if (stats.isSymbolicLink()) {
+      const target = readlinkSync(filePath);
+      return {
+        path: filePath,
+        type: 'symlink',
+        sha256: createHash('sha256').update(target).digest('hex'),
+        size: Buffer.byteLength(target),
+        recordedAt: new Date().toISOString(),
+      };
+    }
+    if (!stats.isFile()) return null;
+    return {
+      path: filePath,
+      type: 'file',
+      sha256: createHash('sha256').update(readFileSync(filePath)).digest('hex'),
+      size: stats.size,
+      recordedAt: new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function createdFileStillMatches(record: CreatedFileRecord): boolean {
+  const current = fingerprintCreatedFile(record.path);
+  return Boolean(
+    current &&
+      current.type === record.type &&
+      current.size === record.size &&
+      current.sha256 === record.sha256
+  );
+}
 
 export function getBackupsDir(): string {
   if (!existsSync(BACKUPS_DIR)) {
@@ -145,7 +220,7 @@ export function safeCopyFile(source: string, destination: string): { success: bo
     } catch {
       if (process.platform === 'linux') {
         try {
-          execSync(`sudo mkdir -p "${destDir}"`, { stdio: 'pipe' });
+          execFileSync('sudo', ['mkdir', '-p', '--', destDir], { stdio: 'pipe' });
         } catch {}
       }
     }
@@ -162,19 +237,13 @@ export function safeCopyFile(source: string, destination: string): { success: bo
 
   // Windows elevation check
   if (process.platform === 'win32') {
-    try {
-      execSync(`copy /Y "${source}" "${destination}"`, { stdio: 'pipe', shell: 'cmd.exe' });
-      return { success: true, usedSudo: false };
-    } catch (err: any) {
-      const isAdmin = isRunningAsAdmin();
-      const hint = isAdmin ? '' : ' (Access Denied. Try running terminal as Administrator.)';
-      return { success: false, usedSudo: false, error: `${err.message || err}${hint}` };
-    }
+    const hint = isRunningAsAdmin() ? '' : ' (Access Denied. Try running terminal as Administrator.)';
+    return { success: false, usedSudo: false, error: `Could not copy file.${hint}` };
   }
 
   // Linux sudo attempt
   try {
-    execSync(`sudo cp "${source}" "${destination}"`, { stdio: 'pipe' });
+    execFileSync('sudo', ['cp', '--', source, destination], { stdio: 'pipe' });
     return { success: true, usedSudo: true };
   } catch (err: any) {
     return { success: false, usedSudo: false, error: err.message || String(err) };
@@ -182,12 +251,31 @@ export function safeCopyFile(source: string, destination: string): { success: bo
 }
 
 /**
- * Safely removes a file or directory, falling back to sudo (Linux) or checking Administrator status (Windows).
+ * Safely removes one regular file or symbolic link. Directories are deliberately
+ * refused so a malformed or stale manifest can never trigger recursive deletion.
  */
 export function safeRemoveFile(targetPath: string): { success: boolean; usedSudo: boolean; error?: string } {
-  if (isPathWritable(targetPath)) {
+  const resolved = resolveFilePath(targetPath);
+  if (!resolved || resolved === path.parse(resolved).root || resolved === homedir()) {
+    return { success: false, usedSudo: false, error: 'Refused unsafe rollback target.' };
+  }
+  if (resolved === PABLO_DATA_DIR || resolved === BACKUPS_DIR || isPathInside(BACKUPS_DIR, resolved)) {
+    return { success: false, usedSudo: false, error: 'Refused to delete Pablo data or backups.' };
+  }
+
+  try {
+    const stats = lstatSync(resolved);
+    if (!stats.isFile() && !stats.isSymbolicLink()) {
+      return { success: false, usedSudo: false, error: 'Refused to recursively delete a directory or special file.' };
+    }
+  } catch (err: any) {
+    return { success: false, usedSudo: false, error: err.message || String(err) };
+  }
+
+  // Unlink permission belongs to the parent directory, not the file contents.
+  if (isPathWritable(path.dirname(resolved))) {
     try {
-      rmSync(targetPath, { recursive: true, force: true });
+      unlinkSync(resolved);
       return { success: true, usedSudo: false };
     } catch {
       // Fall through to platform elevation attempt
@@ -196,19 +284,13 @@ export function safeRemoveFile(targetPath: string): { success: boolean; usedSudo
 
   // Windows elevation check
   if (process.platform === 'win32') {
-    try {
-      execSync(`del /F /Q "${targetPath}" 2>nul || rmdir /S /Q "${targetPath}" 2>nul`, { stdio: 'pipe', shell: 'cmd.exe' });
-      return { success: true, usedSudo: false };
-    } catch (err: any) {
-      const isAdmin = isRunningAsAdmin();
-      const hint = isAdmin ? '' : ' (Access Denied. Try running terminal as Administrator.)';
-      return { success: false, usedSudo: false, error: `${err.message || err}${hint}` };
-    }
+    const hint = isRunningAsAdmin() ? '' : ' (Access Denied. Try running terminal as Administrator.)';
+    return { success: false, usedSudo: false, error: `Could not remove file.${hint}` };
   }
 
   // Linux sudo attempt
   try {
-    execSync(`sudo rm -rf "${targetPath}"`, { stdio: 'pipe' });
+    execFileSync('sudo', ['rm', '-f', '--', resolved], { stdio: 'pipe' });
     return { success: true, usedSudo: true };
   } catch (err: any) {
     return { success: false, usedSudo: false, error: err.message || String(err) };
@@ -228,6 +310,7 @@ export function createBackupSession(command: string, request: string): { session
   mkdirSync(sessionPath, { recursive: true });
 
   const manifest: SessionManifest = {
+    changeTrackingVersion: CHANGE_TRACKING_VERSION,
     sessionId,
     timestamp: now.toISOString(),
     command,
@@ -251,14 +334,7 @@ export function trackAndBackupFile(sessionPath: string, filePath: string): Backu
   if (!resolved) return null;
 
   // Ignore internal Pablo data directory and standard binaries
-  if (
-    resolved.startsWith(BACKUPS_DIR) ||
-    resolved.startsWith('/usr/bin') ||
-    resolved.startsWith('/bin') ||
-    resolved.endsWith('manifest.json')
-  ) {
-    return null;
-  }
+  if (shouldIgnoreTrackedPath(resolved)) return null;
 
   const manifestPath = path.join(sessionPath, 'manifest.json');
   if (!existsSync(manifestPath)) return null;
@@ -269,6 +345,10 @@ export function trackAndBackupFile(sessionPath: string, filePath: string): Backu
   } catch {
     return null;
   }
+
+  // A path first observed as absent belongs to this session. Repeated writes to
+  // it must not turn the newly created content into a bogus "original" backup.
+  if (manifest.createdFiles.includes(resolved)) return null;
 
   if (existsSync(resolved)) {
     const existing = manifest.modifiedFiles.find((m) => m.originalPath === resolved);
@@ -295,10 +375,10 @@ export function trackAndBackupFile(sessionPath: string, filePath: string): Backu
       // If root/protected file on Linux, try with sudo
       if (process.platform === 'linux') {
         try {
-          execSync(`sudo cp "${resolved}" "${backupPath}"`, { stdio: 'pipe' });
+          execFileSync('sudo', ['cp', '--', resolved, backupPath], { stdio: 'pipe' });
           const uid = process.getuid ? process.getuid() : 1000;
           const gid = process.getgid ? process.getgid() : 1000;
-          execSync(`sudo chown ${uid}:${gid} "${backupPath}"`, { stdio: 'pipe' });
+          execFileSync('sudo', ['chown', `${uid}:${gid}`, '--', backupPath], { stdio: 'pipe' });
 
           const item: BackupItem = {
             originalPath: resolved,
@@ -323,6 +403,39 @@ export function trackAndBackupFile(sessionPath: string, filePath: string): Backu
     }
     return null;
   }
+}
+
+/**
+ * Finalizes a possible file creation after the write tool has completed. Only
+ * runtime-observed paths receive a fingerprint; model-authored text is never
+ * accepted as rollback authority.
+ */
+export function finalizeTrackedFile(sessionPath: string, filePath: string): void {
+  const resolved = resolveFilePath(filePath);
+  if (!resolved || shouldIgnoreTrackedPath(resolved)) return;
+
+  const manifestPath = path.join(sessionPath, 'manifest.json');
+  if (!existsSync(manifestPath)) return;
+
+  let manifest: SessionManifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf-8'));
+  } catch {
+    return;
+  }
+
+  if (manifest.changeTrackingVersion !== CHANGE_TRACKING_VERSION || !manifest.createdFiles.includes(resolved)) return;
+
+  const record = existsSync(resolved) ? fingerprintCreatedFile(resolved) : null;
+  manifest.createdFileRecords = (manifest.createdFileRecords || []).filter((item) => item.path !== resolved);
+  if (record) {
+    manifest.createdFileRecords.push(record);
+  } else {
+    // A failed write that produced no regular file/symlink must not leave a
+    // future deletion candidate behind.
+    manifest.createdFiles = manifest.createdFiles.filter((item) => item !== resolved);
+  }
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
 }
 
 /**
@@ -473,7 +586,11 @@ export function getSessionAudit(targetSessionId?: string): { manifest: SessionMa
   if (!session) return null;
 
   const sessionPath = path.join(getBackupsDir(), session.sessionId);
-  const auditPath = session.auditLogPath || path.join(sessionPath, 'SESSION_AUDIT.md');
+  const requestedAuditPath = session.auditLogPath ? path.resolve(session.auditLogPath) : '';
+  const auditPath =
+    requestedAuditPath && isPathInside(sessionPath, requestedAuditPath)
+      ? requestedAuditPath
+      : path.join(sessionPath, 'SESSION_AUDIT.md');
 
   let auditMarkdown = '';
   if (existsSync(auditPath)) {
@@ -518,10 +635,11 @@ export function resolveFilePath(p: string): string | null {
 }
 
 /**
- * Parses the agent stdout to detect created and modified files, updating the session manifest.
- * Used as a supplemental tracker alongside tool parameter interception.
+ * Reconciles physical backup copies with the session manifest. Agent/model
+ * output is intentionally not parsed: text must never grant delete or restore
+ * authority to the rollback engine.
  */
-export function recordSessionChanges(sessionPath: string, stdoutText: string): void {
+export function reconcileSessionBackups(sessionPath: string): void {
   const manifestPath = path.join(sessionPath, 'manifest.json');
   if (!existsSync(manifestPath)) return;
 
@@ -530,32 +648,6 @@ export function recordSessionChanges(sessionPath: string, stdoutText: string): v
     manifest = JSON.parse(readFileSync(manifestPath, 'utf-8'));
   } catch {
     return;
-  }
-
-  // Look for explicit PABLO_CHANGES blocks if emitted
-  const blockMatch = stdoutText.match(/<!-- PABLO_CHANGES\s*([\s\S]*?)\s*-->/);
-  if (blockMatch) {
-    const lines = blockMatch[1].split('\n');
-    for (const line of lines) {
-      const created = line.match(/^CREATED:\s*(.+)$/i);
-      if (created) {
-        const p = resolveFilePath(created[1].trim());
-        if (p && !manifest.createdFiles.includes(p)) manifest.createdFiles.push(p);
-      }
-      const modified = line.match(/^MODIFIED:\s*(.+)$/i);
-      if (modified) {
-        const p = resolveFilePath(modified[1].trim());
-        if (p && !manifest.modifiedFiles.some((m) => m.originalPath === p)) {
-          const { backupPath, backupFileName } = getBackupStoragePath(sessionPath, p);
-          manifest.modifiedFiles.push({
-            originalPath: p,
-            backupPath,
-            backupFileName,
-            timestamp: new Date().toISOString(),
-          });
-        }
-      }
-    }
   }
 
   // Check backup directory for any physical backup copies placed by the agent
@@ -615,6 +707,9 @@ export function listBackupSessions(): SessionManifest[] {
         try {
           const raw = readFileSync(manifestPath, 'utf-8');
           const data = JSON.parse(raw) as SessionManifest;
+          // The directory name is authoritative; never trust a manifest to
+          // redirect later reads or restores outside the backups directory.
+          data.sessionId = entry.name;
           sessions.push(data);
         } catch {
           // ignore corrupted manifest
@@ -666,7 +761,7 @@ export async function restoreSession(targetSessionId?: string): Promise<RestoreR
   }
 
   const modifiedList = manifest.modifiedFiles || [];
-  const createdList = manifest.createdFiles || [];
+  const createdRecords = manifest.changeTrackingVersion === CHANGE_TRACKING_VERSION ? manifest.createdFileRecords || [] : [];
   const movedList = manifest.movedFiles || [];
 
   const restoredFiles: string[] = [];
@@ -674,11 +769,21 @@ export async function restoreSession(targetSessionId?: string): Promise<RestoreR
   const revertedMovedFiles: MovedFileItem[] = [];
   let hasDesktopChanges = false;
 
-  // 1. Remove newly created files
-  if (createdList.length > 0) {
+  // 1. Remove only runtime-observed, fingerprinted, and unchanged files.
+  if ((manifest.createdFiles?.length || 0) > 0 && createdRecords.length === 0) {
+    console.log(
+      `\n  ${chalk.yellow('[WARN]')} Created-file records are legacy, incomplete, or unverified; automatic deletion was skipped.`
+    );
+  }
+  if (createdRecords.length > 0) {
     console.log(`\n${chalk.bold('Removing newly created files:')}`);
-    for (const filePath of createdList) {
+    for (const record of createdRecords) {
+      const filePath = record.path;
       if (existsSync(filePath)) {
+        if (!createdFileStillMatches(record)) {
+          console.log(`  ${chalk.yellow('[SKIPPED]')} File changed after creation; left untouched: ${chalk.cyan(filePath)}`);
+          continue;
+        }
         const removeRes = safeRemoveFile(filePath);
         if (removeRes.success) {
           const sudoTag = removeRes.usedSudo ? chalk.yellow(' (sudo)') : '';
@@ -698,32 +803,47 @@ export async function restoreSession(targetSessionId?: string): Promise<RestoreR
   if (modifiedList.length > 0) {
     console.log(`\n${chalk.bold('Restoring modified files:')}`);
     for (const item of modifiedList) {
+      const originalPath = resolveFilePath(item.originalPath);
+      if (!originalPath || shouldIgnoreTrackedPath(originalPath)) {
+        console.log(`  ${chalk.yellow('[WARN]')} Refused invalid restore target: ${chalk.cyan(item.originalPath)}`);
+        continue;
+      }
+
       // Candidate backup paths supporting Windows drive structure, relative subpaths, and flat backups
-      const { backupPath } = getBackupStoragePath(sessionPath, item.originalPath);
+      const { backupPath } = getBackupStoragePath(sessionPath, originalPath);
       const candidateBackups = [
         item.backupPath,
         backupPath,
         path.join(sessionPath, item.backupFileName),
-        path.join(sessionPath, 'files', item.originalPath.replace(/^(\/|[a-zA-Z]:[/\\])/, '')),
-        path.join(sessionPath, path.basename(item.originalPath)),
-      ].filter(Boolean);
+        path.join(sessionPath, 'files', originalPath.replace(/^(\/|[a-zA-Z]:[/\\])/, '')),
+        path.join(sessionPath, path.basename(originalPath)),
+      ]
+        .filter(Boolean)
+        .map((candidate) => path.resolve(candidate))
+        .filter((candidate) => isPathInside(sessionPath, candidate));
 
-      const sourceBackup = candidateBackups.find((p) => p && existsSync(p));
+      const sourceBackup = candidateBackups.find((candidate) => {
+        try {
+          return lstatSync(candidate).isFile();
+        } catch {
+          return false;
+        }
+      });
 
       if (sourceBackup) {
-        const copyRes = safeCopyFile(sourceBackup, item.originalPath);
+        const copyRes = safeCopyFile(sourceBackup, originalPath);
         if (copyRes.success) {
           const sudoTag = copyRes.usedSudo ? chalk.yellow(' (sudo)') : '';
-          console.log(`  ${chalk.green('[OK]')} Restored: ${chalk.cyan(item.originalPath)}${sudoTag}`);
-          restoredFiles.push(item.originalPath);
-          if (item.originalPath.includes('.desktop') || item.originalPath.includes('.lnk') || item.originalPath.includes('icons')) {
+          console.log(`  ${chalk.green('[OK]')} Restored: ${chalk.cyan(originalPath)}${sudoTag}`);
+          restoredFiles.push(originalPath);
+          if (originalPath.includes('.desktop') || originalPath.includes('.lnk') || originalPath.includes('icons')) {
             hasDesktopChanges = true;
           }
         } else {
-          console.log(`  ${chalk.red('[ERROR]')} Failed to restore ${item.originalPath}: ${copyRes.error}`);
+          console.log(`  ${chalk.red('[ERROR]')} Failed to restore ${originalPath}: ${copyRes.error}`);
         }
       } else {
-        console.log(`  ${chalk.yellow('[WARN]')} Backup copy not found for: ${chalk.cyan(item.originalPath)}`);
+        console.log(`  ${chalk.yellow('[WARN]')} Trusted backup copy not found for: ${chalk.cyan(originalPath)}`);
       }
     }
   }
@@ -732,15 +852,27 @@ export async function restoreSession(targetSessionId?: string): Promise<RestoreR
   if (movedList.length > 0) {
     console.log(`\n${chalk.bold('Reverting moved files:')}`);
     for (const item of movedList) {
-      if (existsSync(item.to) && !existsSync(item.from)) {
-        const moveRes = safeCopyFile(item.to, item.from);
+      const fromPath = resolveFilePath(item.from);
+      const toPath = resolveFilePath(item.to);
+      if (!fromPath || !toPath || fromPath === toPath || shouldIgnoreTrackedPath(fromPath) || shouldIgnoreTrackedPath(toPath)) {
+        console.log(`  ${chalk.yellow('[WARN]')} Refused invalid moved-file record.`);
+        continue;
+      }
+      if (existsSync(toPath) && !existsSync(fromPath)) {
+        const moveRes = safeCopyFile(toPath, fromPath);
         if (moveRes.success) {
-          safeRemoveFile(item.to);
-          const sudoTag = moveRes.usedSudo ? chalk.yellow(' (sudo)') : '';
-          console.log(`  ${chalk.green('[OK]')} Moved back: ${chalk.cyan(item.to)} ➔ ${chalk.cyan(item.from)}${sudoTag}`);
-          revertedMovedFiles.push(item);
+          const removeRes = safeRemoveFile(toPath);
+          if (removeRes.success) {
+            const sudoTag = moveRes.usedSudo || removeRes.usedSudo ? chalk.yellow(' (sudo)') : '';
+            console.log(`  ${chalk.green('[OK]')} Moved back: ${chalk.cyan(toPath)} ➔ ${chalk.cyan(fromPath)}${sudoTag}`);
+            revertedMovedFiles.push({ from: fromPath, to: toPath });
+          } else {
+            console.log(
+              `  ${chalk.yellow('[WARN]')} Copied back but could not remove ${toPath}; both copies were preserved: ${removeRes.error}`
+            );
+          }
         } else {
-          console.log(`  ${chalk.yellow('[WARN]')} Could not move back ${item.to}: ${moveRes.error}`);
+          console.log(`  ${chalk.yellow('[WARN]')} Could not move back ${toPath}: ${moveRes.error}`);
         }
       }
     }

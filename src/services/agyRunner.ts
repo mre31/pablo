@@ -8,7 +8,14 @@ import { printBanner, printError, printInfo, printSuccess, printTaskHeader, prin
 import { renderMarkdown } from '../ui/markdown.js';
 import { createSpinner } from '../ui/spinner.js';
 import { PabloTUI, formatToolParams, extractToolActionDescription } from '../ui/tui.js';
-import { recordSessionChanges, saveSessionAudit, trackAndBackupFile, CommandLogEntry, MovedFileItem } from './backupManager.js';
+import {
+  reconcileSessionBackups,
+  saveSessionAudit,
+  trackAndBackupFile,
+  finalizeTrackedFile,
+  CommandLogEntry,
+  MovedFileItem,
+} from './backupManager.js';
 
 /**
  * Detects if the agent is requesting a user decision, choice, or preference.
@@ -337,17 +344,16 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
               const cmd = toolParams?.CommandLine ? String(toolParams.CommandLine) : undefined;
               const targetFile = toolParams?.TargetFile || toolParams?.AbsolutePath;
 
+              if (options.sessionPath && targetFile) {
+                if (step.tool_name === 'replace_file_content' || step.tool_name === 'write_to_file') {
+                  finalizeTrackedFile(options.sessionPath, String(targetFile));
+                }
+              }
+
               if (cmd) {
                 const mvMatch = cmd.match(/(?:^|&&|;)\s*mv\s+(?:-[a-zA-Z]+\s+)*([^\s]+)\s+([^\s]+)/);
                 if (mvMatch) {
                   movedFiles.push({ from: mvMatch[1], to: mvMatch[2] });
-                }
-              }
-
-              // Also ensure backup tracking on successful completion
-              if (isOk && options.sessionPath && targetFile) {
-                if (step.tool_name === 'replace_file_content' || step.tool_name === 'write_to_file') {
-                  trackAndBackupFile(options.sessionPath, String(targetFile));
                 }
               }
 
@@ -574,7 +580,7 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
       // Record backup changes and generate full SESSION_AUDIT.md
       if (options.sessionPath) {
         try {
-          recordSessionChanges(options.sessionPath, cleanOutput);
+          reconcileSessionBackups(options.sessionPath);
           saveSessionAudit(options.sessionPath, {
             sessionId: path.basename(options.sessionPath),
             timestamp: new Date(startTimestamp).toISOString(),

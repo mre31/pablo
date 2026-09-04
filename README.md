@@ -69,6 +69,12 @@ pablo undo --list
 pablo undo session_2026-08-14T17-08-00
 ```
 
+Rollback safety notes:
+- Pablo automatically restores only changes backed by runtime-observed metadata.
+- A newly created file is removed only while its recorded fingerprint still matches; files changed afterward are preserved.
+- Legacy or unverified created-file records and directories are never deleted automatically.
+- Package, service, registry, and arbitrary shell-command side effects are audit-assisted and may require agent verification; they are not guaranteed to be transactionally reversible.
+
 ### 5. Interactive Mode
 Run Pablo without arguments to open the interactive menu:
 ```bash
