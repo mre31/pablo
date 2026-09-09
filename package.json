@@ -4,15 +4,24 @@
   "description": "Pablo - Local Computer-Use and Desktop Troubleshooting Agent CLI",
   "type": "module",
   "main": "dist/index.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mre31/pablo.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "bin": {
     "pablo": "./dist/index.js"
   },
   "scripts": {
     "build": "tsup",
+    "build:exe": "bun build src/index.ts --compile --outfile dist/pablo",
     "dev": "tsup --watch",
     "start": "node dist/index.js",
     "test": "node --import tsx --test --test-concurrency=1 test/**/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepare": "npm run build"
   },
   "keywords": [
     "pablo",

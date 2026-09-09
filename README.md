@@ -9,6 +9,30 @@ $$\text{Inspect} \longrightarrow \text{Diagnose} \longrightarrow \text{Modify} \
 
 ## 🚀 Installation & Setup
 
+### Hazır binary (Windows / Linux)
+
+GitHub Releases sayfasındaki binary’ler Node.js/npm gerektirmez. En güncel sürümü kurmak için:
+
+**Linux (x64):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mre31/pablo/main/install.sh | bash
+```
+
+Kurulum varsayılan olarak `~/.local/bin/pablo` yoluna yapılır. ARM64 veya farklı mimariler için kaynak koddan kurulum gerekir.
+
+**Windows (x64 PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/mre31/pablo/main/install.ps1 | iex
+```
+
+Kurulum `%LOCALAPPDATA%\Pablo\bin` dizinine yapılır ve kullanıcı PATH’ine eklenir. Yeni bir terminal açtıktan sonra `pablo doctor` çalıştırılabilir.
+
+> Binary yalnızca Pablo’yu ve JavaScript bağımlılıklarını içerir. Pablo’nun bilgisayarı kontrol edebilmesi için Google Antigravity `agy` CLI’si ayrıca kurulmalı ve PATH’te bulunmalıdır.
+
+### Kaynak koddan kurulum
+
 1. **Install dependencies:**
    ```bash
    npm install
@@ -23,6 +47,14 @@ $$\text{Inspect} \longrightarrow \text{Diagnose} \longrightarrow \text{Modify} \
    ```bash
    npm link
    ```
+
+Alternatif olarak GitHub deposundan global kurulum:
+
+```bash
+npm install -g github:mre31/pablo
+```
+
+Bu yöntem Node.js 20+ gerektirir.
 
 ---
 
@@ -44,19 +76,14 @@ Interactive session mode (`-i`):
 pablo fix "configure dual monitor layout on Wayland" -i
 ```
 
-### 2. Inspect & Diagnose (Read-only / Safe Mode)
-Diagnose without applying changes:
+### 2. Ask a Question or Diagnose an Issue
+Ask about your system, configuration, or a symptom:
 ```bash
-pablo inspect "why is port 8080 occupied"
-```
-
-### 3. Ask a Question
-Ask anything about your system or configuration:
-```bash
+pablo ask "why is port 8080 occupied"
 pablo ask "how to set pipewire as default audio server"
 ```
 
-### 4. Undo / Rollback
+### 3. Undo / Rollback
 Revert modified configuration files to their pre-fix state:
 ```bash
 # Undo the most recent fix:
@@ -75,19 +102,19 @@ Rollback safety notes:
 - Legacy or unverified created-file records and directories are never deleted automatically.
 - Package, service, registry, and arbitrary shell-command side effects are audit-assisted and may require agent verification; they are not guaranteed to be transactionally reversible.
 
-### 5. Interactive Mode
+### 4. Interactive Mode
 Run Pablo without arguments to open the interactive menu:
 ```bash
 pablo
 ```
 
-### 6. Doctor (System Health Check)
+### 5. Doctor (System Health Check)
 Verify that `agy`, Node.js, and local system environment are ready:
 ```bash
 pablo doctor
 ```
 
-### 7. Dry Run
+### 6. Dry Run
 Preview the generated prompt and `agy` flags without executing:
 ```bash
 pablo fix "test issue" --dry-run
