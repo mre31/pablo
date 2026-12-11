@@ -47,6 +47,11 @@ export async function handleInteractiveMenu(): Promise<void> {
     validate: (val: string) => (val.trim().length > 0 ? true : 'Please enter a description.'),
   });
 
+  if (typeof promptResponse.input !== 'string' || !promptResponse.input.trim()) {
+    console.log(chalk.gray('Cancelled.'));
+    return;
+  }
+
   let input = promptResponse.input.trim();
   let isDebug = false;
   if (/(?:^|\s)(--debug|-d)(?:\s|$)/i.test(input)) {
@@ -61,15 +66,22 @@ export async function handleInteractiveMenu(): Promise<void> {
     initial: true,
   });
 
+  if (typeof autoApprovePrompt.autoApprove !== 'boolean') {
+    // Cancelled prompt: never fall back to auto-approval.
+    console.log(chalk.gray('Cancelled.'));
+    return;
+  }
+  const approvalOptions = { yes: autoApprovePrompt.autoApprove, safe: !autoApprovePrompt.autoApprove, debug: isDebug };
+
   switch (response.action) {
     case 'fix':
-      await handleFix([input], { yes: autoApprovePrompt.autoApprove, debug: isDebug });
+      await handleFix([input], approvalOptions);
       break;
     case 'inspect':
-      await handleInspect([input], { debug: isDebug });
+      await handleInspect([input], approvalOptions);
       break;
     case 'ask':
-      await handleAsk([input], { debug: isDebug });
+      await handleAsk([input], approvalOptions);
       break;
   }
 }

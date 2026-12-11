@@ -56,6 +56,9 @@ export interface AgyRunnerOptions {
   sessionPath?: string;
   debug?: boolean;
   existingTui?: PabloTUI;
+  /** Shared across follow-up turns so the session audit keeps earlier turns. */
+  commandLog?: CommandLogEntry[];
+  movedFiles?: MovedFileItem[];
 }
 
 function tryParseJson(str: string): any {
@@ -173,6 +176,23 @@ export function findAgyBinary(): string {
 }
 
 /**
+ * Builds spawn parameters. A real .exe is spawned directly (no shell), so the prompt can never be
+ * interpreted by cmd.exe. Only .cmd/.bat/extensionless shims need a shell on Windows; in that case
+ * the command and every argument are quoted so metacharacters (& | > ^ ...) stay inert.
+ */
+export function getSpawnConfig(
+  binary: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform
+): { command: string; args: string[]; shell: boolean } {
+  if (platform !== 'win32' || /\.exe$/i.test(binary)) {
+    return { command: binary, args, shell: false };
+  }
+  const quote = (value: string) => `"${value.replace(/\r?\n/g, ' ').replace(/"/g, '""')}"`;
+  return { command: quote(binary), args: args.map(quote), shell: true };
+}
+
+/**
  * Normalizes user-friendly model aliases (e.g. "3.8", "gemini-3.8") to agy model identifiers.
  */
 export function resolveModelName(model?: string): string {
@@ -257,10 +277,11 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
     }
 
     return new Promise<number>((resolve, reject) => {
-      const child = spawn(agyBinary, args, {
+      const spawnCfg = getSpawnConfig(agyBinary, args);
+      const child = spawn(spawnCfg.command, spawnCfg.args, {
         stdio: 'inherit',
         cwd: options.cwd || process.cwd(),
-        shell: process.platform === 'win32',
+        shell: spawnCfg.shell,
         env: {
           ...process.env,
         },
@@ -299,8 +320,8 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
     let resultStatus = '';
     let resultUsage: any = null;
     let resultDuration: number | null = null;
-    const commandLog: CommandLogEntry[] = [];
-    const movedFiles: MovedFileItem[] = [];
+    const commandLog: CommandLogEntry[] = options.commandLog ?? [];
+    const movedFiles: MovedFileItem[] = options.movedFiles ?? [];
     let currentActiveTool: { name: string; parameters: any; startedAt: number } | null = null;
 
     const processJsonLine = (line: string) => {
@@ -350,7 +371,7 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
                 }
               }
 
-              if (cmd) {
+              if (cmd && isOk) {
                 const mvMatch = cmd.match(/(?:^|&&|;)\s*mv\s+(?:-[a-zA-Z]+\s+)*([^\s]+)\s+([^\s]+)/);
                 if (mvMatch) {
                   movedFiles.push({ from: mvMatch[1], to: mvMatch[2] });
@@ -416,10 +437,11 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
       }
     };
 
-    const child = spawn(agyBinary, args, {
+    const spawnCfg = getSpawnConfig(agyBinary, args);
+    const child = spawn(spawnCfg.command, spawnCfg.args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       cwd: options.cwd || process.cwd(),
-      shell: process.platform === 'win32',
+      shell: spawnCfg.shell,
       env: {
         ...process.env,
       },
@@ -469,6 +491,7 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
     });
 
     child.on('close', async (code) => {
+     try {
       // Process any trailing output line
       if (lineBuffer.trim()) {
         processJsonLine(lineBuffer);
@@ -489,6 +512,8 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
           taskTitle: `${taskTitle} (${userDecision.slice(0, 25)})`,
           prompt: `User selected option: "${userDecision}". Please proceed directly with the required actions, verify, and report the final result.`,
           existingTui: tui,
+          commandLog,
+          movedFiles,
           sessionPath: options.sessionPath,
         });
 
@@ -514,6 +539,8 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
             taskTitle: `${taskTitle} › ${resultAction.followupText.slice(0, 22)}`,
             prompt: resultAction.followupText,
             existingTui: tui,
+          commandLog,
+          movedFiles,
             sessionPath: options.sessionPath,
           });
 
@@ -551,7 +578,7 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
       console.log(chalk.dim('─'.repeat(process.stdout.columns || 60)));
 
       // 3. Print execution summary and token metrics
-      const isSuccess = code === 0 || resultStatus === 'SUCCESS' || cleanOutput.length > 0;
+      const isSuccess = code === 0 || resultStatus === 'SUCCESS';
 
       if (isSuccess) {
         printSuccess('Pablo completed the task.');
@@ -596,6 +623,10 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
       }
 
       resolve(isSuccess ? 0 : (code ?? 1));
+     } catch (err) {
+      tui?.stop();
+      reject(err);
+     }
     });
   });
 }

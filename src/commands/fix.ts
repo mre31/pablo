@@ -30,7 +30,8 @@ export async function handleFix(issueParts: string[], options: FixCommandOptions
   }
 
   // Create a backup session point for rollback support
-  const { sessionPath } = createBackupSession('pablo fix', issue);
+  // (skipped for --dry-run so it does not leave an empty restore point that `pablo undo` would pick as "latest")
+  const sessionPath = options.dryRun ? undefined : createBackupSession('pablo fix', issue).sessionPath;
 
   const fullPrompt = buildPabloPrompt('fix', issue, process.cwd(), sessionPath);
 

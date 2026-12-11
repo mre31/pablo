@@ -226,6 +226,8 @@ export class PabloTUI {
   private isAlternateScreenActive: boolean = false;
   private resizeHandler: (() => void) | null = null;
   private boundCleanup: () => void;
+  private boundSignal: (signal: NodeJS.Signals) => void;
+  private boundFatal: (err: unknown) => void;
   private cachedTaskHeaderLines: string[] = [];
   private keyHandler: ((chunk: Buffer) => void) | null = null;
   private onCancelCallback: (() => void) | null = null;
@@ -256,6 +258,16 @@ export class PabloTUI {
     };
 
     this.boundCleanup = this.cleanupOnExit.bind(this);
+    // Restore the terminal AND terminate: a bare listener would swallow the signal / error.
+    this.boundSignal = (signal) => {
+      this.cleanupOnExit();
+      process.exit(signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 129);
+    };
+    this.boundFatal = (err) => {
+      this.cleanupOnExit();
+      console.error(err instanceof Error ? err.stack || err.message : String(err));
+      process.exit(1);
+    };
     this.rebuildTaskHeaderCache('00:00');
   }
 
@@ -337,12 +349,12 @@ export class PabloTUI {
     process.stdout.on('resize', this.resizeHandler);
 
     // 6. Register exit and fail-safe handlers
-    process.on('SIGINT', this.boundCleanup);
-    process.on('SIGTERM', this.boundCleanup);
-    process.on('SIGHUP', this.boundCleanup);
+    process.on('SIGINT', this.boundSignal);
+    process.on('SIGTERM', this.boundSignal);
+    process.on('SIGHUP', this.boundSignal);
     process.on('exit', this.boundCleanup);
-    process.on('uncaughtException', this.boundCleanup);
-    process.on('unhandledRejection', this.boundCleanup);
+    process.on('uncaughtException', this.boundFatal);
+    process.on('unhandledRejection', this.boundFatal);
 
     // 7. Start smooth animation loop (80ms) that flows the banner gradient left-to-right
     this.timer = setInterval(() => {
@@ -371,12 +383,12 @@ export class PabloTUI {
       } catch {}
     }
 
-    process.removeListener('SIGINT', this.boundCleanup);
-    process.removeListener('SIGTERM', this.boundCleanup);
-    process.removeListener('SIGHUP', this.boundCleanup);
+    process.removeListener('SIGINT', this.boundSignal);
+    process.removeListener('SIGTERM', this.boundSignal);
+    process.removeListener('SIGHUP', this.boundSignal);
     process.removeListener('exit', this.boundCleanup);
-    process.removeListener('uncaughtException', this.boundCleanup);
-    process.removeListener('unhandledRejection', this.boundCleanup);
+    process.removeListener('uncaughtException', this.boundFatal);
+    process.removeListener('unhandledRejection', this.boundFatal);
 
     if (this.isAlternateScreenActive) {
       process.stdout.write('\x1b]0;Pablo CLI\x07');
