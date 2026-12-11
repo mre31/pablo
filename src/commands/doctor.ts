@@ -22,6 +22,7 @@ export async function handleDoctor(): Promise<void> {
   // 2. Antigravity (agy) CLI Check
   console.log(`\n${chalk.bold('Antigravity CLI (agy):')}`);
   const agyPath = findAgyBinary();
+  let agyOk = true;
   try {
     const agyHelpOutput = execSync(`"${agyPath}" --help`, {
       encoding: 'utf8',
@@ -35,6 +36,7 @@ export async function handleDoctor(): Promise<void> {
       console.log(`  ${chalk.green('[OK]')} Binary Path: ${chalk.cyan(agyPath)}`);
     }
   } catch (err: any) {
+    agyOk = false;
     console.log(`  ${chalk.red('[ERROR]')} agy check failed: ${chalk.red(err.message)}`);
   }
 
@@ -118,5 +120,10 @@ export async function handleDoctor(): Promise<void> {
   console.log(`  ${chalk.blue('[INFO]')} Backups Location: ${chalk.cyan(backupsDir)}`);
   console.log(`  ${chalk.blue('[INFO]')} Active Restore Points: ${chalk.cyan(String(sessions.length))}`);
 
-  console.log(`\n${chalk.green.bold('Pablo is fully configured and ready to troubleshoot on your machine!')}\n`);
+  if (agyOk) {
+    console.log(`\n${chalk.green.bold('Pablo is fully configured and ready to troubleshoot on your machine!')}\n`);
+  } else {
+    console.log(`\n${chalk.red.bold('Pablo is not ready: the Antigravity CLI (agy) is missing or not working.')}\n`);
+    process.exitCode = 1;
+  }
 }

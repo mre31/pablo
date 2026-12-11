@@ -97,7 +97,7 @@ const CHANGE_TRACKING_VERSION = 2;
 
 function isPathInside(parent: string, candidate: string): boolean {
   const relative = path.relative(path.resolve(parent), path.resolve(candidate));
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+  return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 function shouldIgnoreTrackedPath(resolved: string): boolean {
@@ -888,7 +888,7 @@ export async function restoreSession(targetSessionId?: string): Promise<RestoreR
       } catch {}
     } else if (process.platform === 'win32') {
       try {
-        execSync('ie4uinit.exe -show 2>nul || true');
+        execSync('ie4uinit.exe -show', { stdio: 'ignore' });
         console.log(`\n  ${chalk.blue('[INFO]')} Refreshed Windows shell icon cache.`);
       } catch {}
     }
