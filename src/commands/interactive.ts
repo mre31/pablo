@@ -1,7 +1,6 @@
 import prompts from 'prompts';
 import chalk from 'chalk';
 import { handleFix } from './fix.js';
-import { handleInspect } from './inspect.js';
 import { handleAsk } from './ask.js';
 import { handleUndo } from './undo.js';
 import { handleDoctor } from './doctor.js';
@@ -17,7 +16,6 @@ export async function handleInteractiveMenu(): Promise<void> {
     message: 'What would you like Pablo to do?',
     choices: [
       { title: 'Fix a system/desktop issue', value: 'fix' },
-      { title: 'Inspect & Diagnose a component', value: 'inspect' },
       { title: 'Ask a Linux / Desktop question', value: 'ask' },
       { title: 'Undo last fix (Rollback)', value: 'undo' },
       { title: 'Run Pablo Doctor (Health check)', value: 'doctor' },
@@ -76,9 +74,6 @@ export async function handleInteractiveMenu(): Promise<void> {
   switch (response.action) {
     case 'fix':
       await handleFix([input], approvalOptions);
-      break;
-    case 'inspect':
-      await handleInspect([input], approvalOptions);
       break;
     case 'ask':
       await handleAsk([input], approvalOptions);

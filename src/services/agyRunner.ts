@@ -1,6 +1,6 @@
 import { spawn, execSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { constants, homedir } from 'node:os';
 import path from 'node:path';
 import chalk from 'chalk';
 import prompts from 'prompts';
@@ -44,7 +44,7 @@ export function detectUserDecisionRequest(text: string): boolean {
 export interface AgyRunnerOptions {
   prompt: string;
   taskTitle?: string;
-  taskMode?: 'fix' | 'inspect' | 'ask' | string;
+  taskMode?: 'fix' | 'ask' | string;
   interactive?: boolean;
   autoApprove?: boolean;
   effort?: 'low' | 'medium' | 'high';
@@ -56,9 +56,6 @@ export interface AgyRunnerOptions {
   sessionPath?: string;
   debug?: boolean;
   existingTui?: PabloTUI;
-  /** Shared across follow-up turns so the session audit keeps earlier turns. */
-  commandLog?: CommandLogEntry[];
-  movedFiles?: MovedFileItem[];
 }
 
 function tryParseJson(str: string): any {
@@ -216,12 +213,34 @@ export function resolveModelName(model?: string): string {
   return model;
 }
 
+interface SessionHistory {
+  startedAt: number;
+  request: string;
+  commandLog: CommandLogEntry[];
+  movedFiles: MovedFileItem[];
+  responses: string[];
+}
+
+function getExitCode(code: number | null, signal: NodeJS.Signals | null, status = ''): number {
+  if (signal) return 128 + (constants.signals[signal] || 0);
+  if (code !== 0) return code ?? 1;
+  return !status || status.toUpperCase() === 'SUCCESS' ? 0 : 1;
+}
+
 /**
- * Runs the agy CLI with the given options and prompt.
- * Keeps normal terminal scrollback clean using alternate screen buffer during execution,
- * and renders the classic banner and final markdown report upon completion.
+ * Runs agy with a shared history across decisions and follow-up turns.
  */
 export async function runAgy(options: AgyRunnerOptions): Promise<number> {
+  return runAgyTurn(options, {
+    startedAt: Date.now(),
+    request: options.taskTitle || 'Executing Task',
+    commandLog: [],
+    movedFiles: [],
+    responses: [],
+  });
+}
+
+async function runAgyTurn(options: AgyRunnerOptions, history: SessionHistory): Promise<number> {
   const agyBinary = findAgyBinary();
   const args: string[] = [];
 
@@ -292,8 +311,8 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
         reject(err);
       });
 
-      child.on('close', (code) => {
-        resolve(code ?? 0);
+      child.on('close', (code, signal) => {
+        resolve(getExitCode(code, signal));
       });
     });
   }
@@ -320,8 +339,9 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
     let resultStatus = '';
     let resultUsage: any = null;
     let resultDuration: number | null = null;
-    const commandLog: CommandLogEntry[] = options.commandLog ?? [];
-    const movedFiles: MovedFileItem[] = options.movedFiles ?? [];
+    const commandLog = history.commandLog;
+    const movedFiles = history.movedFiles;
+    let spawnFailed = false;
     let currentActiveTool: { name: string; parameters: any; startedAt: number } | null = null;
 
     const processJsonLine = (line: string) => {
@@ -475,6 +495,7 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
     });
 
     child.on('error', (err) => {
+      spawnFailed = true;
       if (tui) {
         tui.stop();
       }
@@ -490,35 +511,64 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
       reject(err);
     });
 
-    child.on('close', async (code) => {
-     try {
+    const finishTurn = async (code: number | null, signal: NodeJS.Signals | null): Promise<number> => {
       // Process any trailing output line
       if (lineBuffer.trim()) {
         processJsonLine(lineBuffer);
         lineBuffer = '';
       }
 
+      const exitCode = getExitCode(code, signal, resultStatus);
+      const isSuccess = exitCode === 0;
+      const failureMessage = `Pablo failed (exit code ${exitCode}${signal ? `, signal ${signal}` : ''}${resultStatus ? `, status ${resultStatus}` : ''}).`;
+      const totalElapsedSec = Math.floor((Date.now() - startTimestamp) / 1000);
+      const finalMins = String(Math.floor(totalElapsedSec / 60)).padStart(2, '0');
+      const finalSecs = String(totalElapsedSec % 60).padStart(2, '0');
+      const finalTimeStr = `${finalMins}:${finalSecs}`;
+
+      // Persist every turn before waiting for input or launching a continuation.
+      // Shared history keeps earlier commands, moves, and reports in the snapshot.
+      if (options.sessionPath) {
+        history.responses.push(
+          `### Turn ${history.responses.length + 1}: ${taskTitle}\n\n` +
+          `${accumulatedResponse || rawFallbackBuffer || stderrBuffer || '_No response text._'}\n\n` +
+          `**Execution:** ${isSuccess ? 'SUCCESS' : failureMessage}`
+        );
+        const elapsed = Math.floor((Date.now() - history.startedAt) / 1000);
+        try {
+          reconcileSessionBackups(options.sessionPath);
+          saveSessionAudit(options.sessionPath, {
+            sessionId: path.basename(options.sessionPath),
+            timestamp: new Date(history.startedAt).toISOString(),
+            command: options.taskMode ? `pablo ${options.taskMode}` : 'pablo',
+            request: history.request,
+            model: selectedModel,
+            durationStr: `${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`,
+            commandLog,
+            movedFiles,
+            finalOutput: history.responses.join('\n\n'),
+          });
+        } catch (err) {
+          throw new Error(`Could not save session audit: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
       // Check if the agent requested a decision via ```pablo-choice ... ```
       const choice = extractPabloChoice(accumulatedResponse || rawFallbackBuffer);
 
-      if (choice && tui && isTTY && !options.dryRun) {
+      if (isSuccess && choice && tui && isTTY && !options.dryRun) {
         // STAY in the TUI! Prompt user directly in the TUI!
         const userDecision = await tui.promptChoice(choice.question, choice.options);
 
         // Run next turn seamlessly with the SAME TUI instance!
-        const followUpCode = await runAgy({
+        return runAgyTurn({
           ...options,
           continueSession: true,
           taskTitle: `${taskTitle} (${userDecision.slice(0, 25)})`,
           prompt: `User selected option: "${userDecision}". Please proceed directly with the required actions, verify, and report the final result.`,
           existingTui: tui,
-          commandLog,
-          movedFiles,
           sessionPath: options.sessionPath,
-        });
-
-        resolve(followUpCode);
-        return;
+        }, history);
       }
 
       // Clean choice blocks and internal tags from finalOutput before displaying final report
@@ -529,23 +579,21 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
 
       // 1. Task complete: If in interactive TUI, show the scrollable result view with follow-up support!
       if (tui && isTTY && !options.dryRun) {
-        const resultAction = await tui.showResult(cleanOutput || 'Task completed.');
+        const resultText = isSuccess
+          ? cleanOutput || 'Task completed.'
+          : `${cleanOutput || stderrBuffer.trim()}\n\n${failureMessage}`.trim();
+        const resultAction = await tui.showResult(resultText, isSuccess);
 
         if (resultAction.action === 'followup' && resultAction.followupText) {
           // User asked a follow-up question or command: continue session in the same TUI!
-          const followUpCode = await runAgy({
+          return runAgyTurn({
             ...options,
             continueSession: true,
             taskTitle: `${taskTitle} › ${resultAction.followupText.slice(0, 22)}`,
             prompt: resultAction.followupText,
             existingTui: tui,
-          commandLog,
-          movedFiles,
             sessionPath: options.sessionPath,
-          });
-
-          resolve(followUpCode);
-          return;
+          }, history);
         }
 
         // User exited result view ('q', Esc, or empty Enter)
@@ -553,14 +601,9 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
       } else if (tui) {
         tui.stop();
       } else if (nonTtySpinner) {
-        if (code === 0) nonTtySpinner.succeed('Agent execution completed.');
-        else nonTtySpinner.fail(`Agent failed with code ${code}`);
+        if (isSuccess) nonTtySpinner.succeed('Agent execution completed.');
+        else nonTtySpinner.fail(failureMessage);
       }
-
-      const totalElapsedSec = Math.floor((Date.now() - startTimestamp) / 1000);
-      const finalMins = String(Math.floor(totalElapsedSec / 60)).padStart(2, '0');
-      const finalSecs = String(totalElapsedSec % 60).padStart(2, '0');
-      const finalTimeStr = `${finalMins}:${finalSecs}`;
 
       // 2. NOW in normal terminal: render final report once
       printBanner();
@@ -578,15 +621,13 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
       console.log(chalk.dim('─'.repeat(process.stdout.columns || 60)));
 
       // 3. Print execution summary and token metrics
-      const isSuccess = code === 0 || resultStatus === 'SUCCESS';
-
       if (isSuccess) {
         printSuccess('Pablo completed the task.');
         if (taskMode === 'fix') {
           console.log(chalk.gray(`\nTo undo any modified files from this action, run: `) + chalk.cyan.bold('pablo undo'));
         }
       } else {
-        printError(`Pablo exited with code ${code}`);
+        printError(failureMessage);
       }
 
       if (resultUsage) {
@@ -604,29 +645,16 @@ export async function runAgy(options: AgyRunnerOptions): Promise<number> {
       }
       console.log('');
 
-      // Record backup changes and generate full SESSION_AUDIT.md
-      if (options.sessionPath) {
-        try {
-          reconcileSessionBackups(options.sessionPath);
-          saveSessionAudit(options.sessionPath, {
-            sessionId: path.basename(options.sessionPath),
-            timestamp: new Date(startTimestamp).toISOString(),
-            command: options.taskMode ? `pablo ${options.taskMode}` : 'pablo',
-            request: taskTitle,
-            model: selectedModel,
-            durationStr: finalTimeStr,
-            commandLog,
-            movedFiles,
-            finalOutput: cleanOutput,
-          });
-        } catch {}
-      }
+      return exitCode;
+    };
 
-      resolve(isSuccess ? 0 : (code ?? 1));
-     } catch (err) {
-      tui?.stop();
-      reject(err);
-     }
+    child.on('close', (code, signal) => {
+      if (spawnFailed) return;
+      void finishTurn(code, signal).then(resolve).catch((err) => {
+        tui?.stop();
+        nonTtySpinner?.fail(err.message || String(err));
+        reject(err);
+      });
     });
   });
 }

@@ -1,6 +1,5 @@
 import { Command } from 'commander';
 import { handleFix } from './commands/fix.js';
-import { handleInspect } from './commands/inspect.js';
 import { handleAsk } from './commands/ask.js';
 import { handleUndo } from './commands/undo.js';
 import { handleDoctor } from './commands/doctor.js';
@@ -38,18 +37,7 @@ addCommonOptions(
     })
 );
 
-// 2. INSPECT Command
-addCommonOptions(
-  program
-    .command('inspect')
-    .description('Safely diagnose and inspect a system component without modifying')
-    .argument('<target...>', 'The component, process, or symptom to inspect')
-    .action(async (targetParts: string[], options) => {
-      await handleInspect(targetParts, options);
-    })
-);
-
-// 3. ASK Command
+// 2. ASK Command
 addCommonOptions(
   program
     .command('ask')
@@ -60,7 +48,7 @@ addCommonOptions(
     })
 );
 
-// 4. UNDO Command
+// 3. UNDO Command
 program
   .command('undo')
   .description('Rollback and restore configuration files modified in previous fix sessions with AI handover')
@@ -74,7 +62,7 @@ program
     await handleUndo(sessionIdParts, options);
   });
 
-// 5. DOCTOR Command
+// 4. DOCTOR Command
 program
   .command('doctor')
   .description('Check health of agy, Node.js, and local system environment')
@@ -82,7 +70,7 @@ program
     await handleDoctor();
   });
 
-// 6. INTERACTIVE Command
+// 5. INTERACTIVE Command
 program
   .command('interactive')
   .description('Open the interactive Pablo menu')
@@ -95,7 +83,7 @@ program.action(async () => {
   if (process.argv.length <= 2) {
     await handleInteractiveMenu();
   } else {
-    program.help();
+    program.help({ error: true });
   }
 });
 

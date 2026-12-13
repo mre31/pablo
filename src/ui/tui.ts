@@ -217,6 +217,7 @@ export interface ResultViewState {
   scrollOffset: number;
   followupInput: string;
   totalDurationStr: string;
+  outcome: 'Completed' | 'Failed';
 }
 
 export class PabloTUI {
@@ -584,7 +585,7 @@ export class PabloTUI {
     }
   }
 
-  public showResult(markdownContent: string): Promise<{ action: 'exit' | 'followup'; followupText?: string }> {
+  public showResult(markdownContent: string, success = true): Promise<{ action: 'exit' | 'followup'; followupText?: string }> {
     return new Promise((resolve) => {
       const cols = Math.max(40, process.stdout.columns || 80);
       const formatted = renderMarkdown(markdownContent);
@@ -601,11 +602,12 @@ export class PabloTUI {
         scrollOffset: 0,
         followupInput: '',
         totalDurationStr,
+        outcome: success ? 'Completed' : 'Failed',
       };
       this.resultResolver = resolve;
 
       this.lastTimeStr = totalDurationStr;
-      this.rebuildTaskHeaderCache(totalDurationStr, 'COMPLETED');
+      this.rebuildTaskHeaderCache(totalDurationStr, success ? 'COMPLETED' : 'FAILED');
 
       process.stdout.write('\x1b[2J\x1b[H');
       this.render();
@@ -801,7 +803,7 @@ export class PabloTUI {
       if (isCompact) {
         const compactHeader = getCompactTaskHeaderString(
           this.state.taskTitle,
-          `Mode: ${this.state.taskMode.toUpperCase()} • Completed • Duration: ${r.totalDurationStr}`
+          `Mode: ${this.state.taskMode.toUpperCase()} • ${r.outcome} • Duration: ${r.totalDurationStr}`
         );
         headerSectionLines = [...compactHeader.split('\n'), ''];
       } else {
